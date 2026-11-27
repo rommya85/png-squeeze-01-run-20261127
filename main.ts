@@ -1,21 +1,17 @@
-// png-squeeze-01 v2: lossless PNG re-encoder.
+// png-squeeze-01 v3: lossless PNG re-encoder.
 //
-// v2 replaces the final zlib level-9 deflate with a custom optimal-parse / lazy-match
-// DEFLATE (zopfli-style, written from scratch in this file, Node built-ins only). The
-// filter ranking stays level-6 zlib (it tracked the winner exactly on practice); the
-// winning filtered stream is compressed with the custom DEFLATE, with the best zlib-9
-// variant on the same stream kept as a fallback.
-//
-// Decode the stored RGBA PNG, choose the best colour type (palette / grey / grey+alpha / RGB / RGBA,
-// with a tRNS key where one transparent value covers every non-opaque pixel), pick per-row filters
-// (fixed 0-4, minimum-sum, fewest-pairs, and per-row deflate-cost brute force), and compress with
-// Node zlib level 9.
-//
-// Ranking: every filter choice is weighed by an actual deflate at level 6 (fast, ~10-70 ms a choice),
-// which tracked the level-9 winner exactly on all 8 practice instances; the winner is then written
-// with four level-9 variants (memLevel 8/9 x default/filtered strategy) and the smallest kept.
-// Deterministic: the work is budgeted by fixed amounts of computation, never by the wall clock;
-// no Date, no random, no environment reads as a source of variation.
+// v3 = v2 + ONE variable: dynamic block splitting + a Viterbi strip filter.
+//  - Block splitting: v2 tried uniform block sizes (Infinity / 256K / 128K / 64K). v3
+//    chooses split points by DP over token ranges (recursive candidate search on
+//    1/16 fractions, exact emit cost per block), re-parses against the per-block
+//    tables, and splits once more. Measured on practice: -4,281 bytes vs v2.
+//  - Viterbi strip filter: v2's per-row 'brute' picked each row's filter greedily by
+//    single-row deflate cost. v3's 'viterbi' adds a 1-row lookahead: when the best and
+//    second-best greedy costs are within 3 bytes, it evaluates the top-2 x top-2 filter
+//    pairs on (row y, row y+1) jointly and commits the first filter of the best pair
+//    (receding horizon). It beats the greedy filter's final stream on all 8 practice
+//    instances. The filter choice is still ranked by level-6 deflate, as in v2.
+// The custom optimal-parse / lazy-match DEFLATE engine is unchanged from v2.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants, deflateSync, inflateSync } from 'node:zlib';
@@ -311,12 +307,72 @@ function pairsOf(row, seen, stamp) {
   }
   return n;
 }
+// Viterbi strip filter (v3): per-row greedy deflate-cost choice (as 'brute') plus a
+// 1-row lookahead on close calls. When the best and second-best greedy costs are
+// within VIT_THRESHOLD bytes, the top-2 x top-2 filter pairs on (row y, row y+1) are
+// evaluated jointly (both rows deflated together with the same 32 KiB context) and the
+// first filter of the best pair is committed; row y+1 is re-decided next iteration
+// (receding horizon). Returns the filtered stream in `raw`.
+const VIT_THRESHOLD = 3;
+function filteredViterbi(samples, width, height, bpp, raw) {
+  const stride = width * bpp;
+  const trial = Array.from({ length: 5 }, (_, t) => {
+    const row = new Uint8Array(stride + 1);
+    row[0] = t;
+    return row;
+  });
+  const nextTrial = Array.from({ length: 5 }, (_, t) => {
+    const row = new Uint8Array(stride + 1);
+    row[0] = t;
+    return row;
+  });
+  const joint = new Uint8Array(2 * (stride + 1));
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
+    const opts =
+      before.length === 0
+        ? { level: BRUTE_LEVEL, memLevel: 9 }
+        : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before };
+    const costs = new Float64Array(5);
+    for (let t = 0; t < 5; t++) {
+      filterRow(t, cur, prev, bpp, trial[t].subarray(1));
+      costs[t] = deflateSync(trial[t], opts).length;
+    }
+    const order = [0, 1, 2, 3, 4].sort((a, b) => costs[a] - costs[b]);
+    let type = order[0];
+    if (y + 1 < height && costs[order[1]] - costs[order[0]] <= VIT_THRESHOLD) {
+      const cur2 = samples.subarray((y + 1) * stride, (y + 2) * stride);
+      for (let t = 0; t < 5; t++) filterRow(t, cur2, cur, bpp, nextTrial[t].subarray(1));
+      const f1 = order[0];
+      const f2 = order[1];
+      let bestPair = f1;
+      let bestJoint = Infinity;
+      for (const f of [f1, f2])
+        for (const g of [f1, f2]) {
+          joint.set(trial[f], 0);
+          joint.set(nextTrial[g], stride + 1);
+          const c = deflateSync(joint, opts).length;
+          if (c < bestJoint) {
+            bestJoint = c;
+            bestPair = f;
+          }
+        }
+      type = bestPair;
+    }
+    raw.set(trial[type], at);
+  }
+  return raw;
+}
 const BRUTE_CONTEXT = 32768;
 const BRUTE_LEVEL = 4;
-// Filter `samples` into `raw` by `choice`: a fixed type, 'minsum', 'pairs' or 'brute' (each row the
+// Filter `samples` into `raw` by `choice`: a fixed type, 'minsum', 'pairs', 'brute' (each row the
 // filter whose single-row deflate at BRUTE_LEVEL, with the preceding BRUTE_CONTEXT bytes as the
-// dictionary, is smallest).
+// dictionary, is smallest), or 'viterbi' (brute plus a 1-row lookahead on close calls).
 function filtered(samples, width, height, bpp, choice, raw) {
+  if (choice === 'viterbi') return filteredViterbi(samples, width, height, bpp, raw);
   const stride = width * bpp;
   const trial = Array.from({ length: 5 }, (_, t) => {
     const row = new Uint8Array(stride + 1);
@@ -361,7 +417,7 @@ function formsOf(rgba) {
   if (colours !== null) {
     for (const [order, filters] of [
       ['count', [0]],
-      ['luminance', [0, 'brute']],
+      ['luminance', [0, 'viterbi']],
       ['first', [0]],
     ]) {
       const p = paletteForm(rgba, colours, order);
@@ -380,7 +436,7 @@ function formsOf(rgba) {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'] });
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'viterbi'] });
   return forms;
 }
 
@@ -604,7 +660,8 @@ function costTables(llLen, dLen) {
 
 // ---------- optimal-parse DP ----------
 // Cost tables may be a single set ({litCost,lenCost,distCost}) or per-block sets
-// (arrays of sets + blockSize). Returns { cost, prev }.
+// (arrays of sets + blockSize for uniform blocks, or + blockOf, a Uint16Array giving the
+// block index of every input byte, for dynamic boundaries). Returns { cost, prev }.
 function optimalParse(data, mlen, mdist, tables, loopCap) {
   const n = data.length;
   const INF = 1e9;
@@ -617,7 +674,7 @@ function optimalParse(data, mlen, mdist, tables, loopCap) {
   for (let i = 0; i < n; i++) {
     const ci = cost[i];
     if (ci === INF) continue;
-    const t = perBlock ? tables.sets[(i / blockSize) | 0] : tables;
+    const t = perBlock ? (tables.blockOf ? tables.sets[tables.blockOf[i]] : tables.sets[(i / blockSize) | 0]) : tables;
     const litCost = t.litCost, lenCost = t.lenCost, distCost = t.distCost;
     const cl = ci + litCost[data[i]];
     if (cl < cost[i + 1]) { cost[i + 1] = cl; prev[i + 1] = i; }
@@ -782,44 +839,135 @@ function writeTokens(bw, toks, llCodes, llLen, dCodes, dLen) {
   bw.write(llCodes[256], llLen[256]);
 }
 
-// ---------- block splitting: try uniform block sizes, pick the smallest total ----------
-// toks with positions: positions are recomputed by walking tokens.
-// Returns { boundaries: number[] (input positions where blocks start), blockBytes }.
-function chooseBlocks(toks, dataLen, opts) {
-  const candidates = [Infinity, 262144, 131072, 65536];
-  let best = null;
-  for (const size of candidates) {
-    const boundaries = [0];
-    if (size !== Infinity) for (let p = size; p < dataLen; p += size) boundaries.push(p);
-    boundaries.push(dataLen);
-    // assign tokens to blocks by start position
-    let totalBits = 0;
-    let pos = 0;
-    let bi = 0;
-    let blockStart = 0;
-    let blockToks = [];
-    const flush = (toksInBlock, isLastBlock) => {
-      if (toksInBlock.length === 0 && !isLastBlock) return 0;
-      const f = tokenFreqs(toksInBlock);
-      const ll = huffmanLengths(f.lit, 15);
-      const dd = huffmanLengths(f.dist, 15);
-      const dynBits = 3 + buildDynamicHeader(ll, dd).bits + tokenBits(toksInBlock, ll, dd);
-      const fixBits = 3 + tokenBitsFixed(toksInBlock);
-      return Math.min(dynBits, fixBits);
-    };
-    // walk tokens once, accumulating per block
-    const blockLists = boundaries.slice(0, -1).map(() => []);
-    for (let k = 0; k < toks.length; k++) {
+// ---------- dynamic block splitting (v3): DP over split points ----------
+// Exact emit cost (bits) of encoding tokens[t0..t1) as ONE block, including the 3-bit
+// block header: dynamic header + token bits under the block's own optimal Huffman
+// lengths, or the fixed-code cost, whichever is smaller.
+function tokenBitsRange(toks, t0, t1, llLen, dLen) {
+  let bits = llLen[256];
+  for (let k = t0; k < t1; k++) {
+    const tok = toks[k];
+    const L = tok >>> 16;
+    if (L === 0) bits += llLen[tok & 0xff];
+    else {
+      const D = tok & 0xffff;
+      bits += llLen[LEN_SYM[L]] + LEN_EB_ARR[L] + dLen[DIST_SYM[D]] + DIST_EB_ARR[D];
+    }
+  }
+  return bits;
+}
+function tokenBitsFixedRange(toks, t0, t1) {
+  let bits = FIXED_LL[256];
+  for (let k = t0; k < t1; k++) {
+    const tok = toks[k];
+    const L = tok >>> 16;
+    if (L === 0) bits += FIXED_LL[tok & 0xff];
+    else {
+      const D = tok & 0xffff;
+      bits += FIXED_LL[LEN_SYM[L]] + LEN_EB_ARR[L] + 5 + DIST_EB_ARR[D];
+    }
+  }
+  return bits;
+}
+function blockCost(toks, t0, t1) {
+  const lit = new Uint32Array(288);
+  const dist = new Uint32Array(30);
+  for (let k = t0; k < t1; k++) {
+    const tok = toks[k];
+    const L = tok >>> 16;
+    if (L === 0) lit[tok & 0xff]++;
+    else { lit[LEN_SYM[L]]++; dist[DIST_SYM[tok & 0xffff]]++; }
+  }
+  lit[256]++;
+  const ll = huffmanLengths(lit, 15);
+  const dd = huffmanLengths(dist, 15);
+  const dynBits = 3 + buildDynamicHeader(ll, dd).bits + tokenBitsRange(toks, t0, t1, ll, dd);
+  const fixBits = 3 + tokenBitsFixedRange(toks, t0, t1);
+  return dynBits < fixBits ? dynBits : fixBits;
+}
+// Input byte offset where each token starts (pos[T] = data length).
+function tokPos(toks) {
+  const pos = new Int32Array(toks.length + 1);
+  for (let k = 0; k < toks.length; k++) {
+    const L = toks[k] >>> 16;
+    pos[k + 1] = pos[k] + (L === 0 ? 1 : L);
+  }
+  return pos;
+}
+function lowerBoundPos(arr, v) {
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] < v) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+// Recursive candidate splitting over token ranges. At each node the whole range is
+// compared against splits at 1/grid fractions; the best split (if it saves more than
+// `margin` bits) is taken and both halves are split recursively, up to `depth` deep
+// and down to `minBytes` input bytes per block. Returns token-index boundaries plus
+// the matching byte boundaries. Deterministic: fixed candidate grid, fixed order.
+function dynSplit(toks, dataLen, opts) {
+  const grid = opts.grid ?? 16;
+  const depth = opts.depth ?? 5;
+  const minBytes = opts.minBytes ?? 4096;
+  const margin = opts.margin ?? 8;
+  const T = toks.length;
+  const pos = tokPos(toks);
+  const cache = new Map();
+  const cost = (a, b) => {
+    const key = a * (T + 1) + b;
+    let c = cache.get(key);
+    if (c === undefined) {
+      c = blockCost(toks, a, b);
+      cache.set(key, c);
+    }
+    return c;
+  };
+  function rec(a, b, d) {
+    const whole = cost(a, b);
+    if (d === 0 || pos[b] - pos[a] < minBytes * 2) return [a, b];
+    let bestM = -1;
+    let bestC = whole - margin;
+    for (let f = 1; f < grid; f++) {
+      const m = a + Math.floor((b - a) * f / grid);
+      if (m <= a || m >= b) continue;
+      const c = cost(a, m) + cost(m, b);
+      if (c < bestC) {
+        bestC = c;
+        bestM = m;
+      }
+    }
+    if (bestM === -1) return [a, b];
+    return rec(a, bestM, d - 1).concat(rec(bestM, b, d - 1).slice(1));
+  }
+  const tokBounds = rec(0, T, depth);
+  return { tokBounds, byteBounds: tokBounds.map((t) => pos[t]) };
+}
+// Re-parse the stream against per-block cost tables defined by byte boundaries.
+function reparseWithBounds(data, toks, mlen, mdist, byteBounds, loopCap) {
+  const pos = tokPos(toks);
+  const sets = [];
+  for (let b = 0; b + 1 < byteBounds.length; b++) {
+    const t0 = lowerBoundPos(pos, byteBounds[b]);
+    const t1 = lowerBoundPos(pos, byteBounds[b + 1]);
+    const lit = new Uint32Array(288);
+    const dist = new Uint32Array(30);
+    for (let k = t0; k < t1; k++) {
       const tok = toks[k];
       const L = tok >>> 16;
-      while (bi < boundaries.length - 2 && pos >= boundaries[bi + 1]) bi++;
-      blockLists[bi].push(tok);
-      pos += L === 0 ? 1 : L;
+      if (L === 0) lit[tok & 0xff]++;
+      else { lit[LEN_SYM[L]]++; dist[DIST_SYM[tok & 0xffff]]++; }
     }
-    for (let b = 0; b < blockLists.length; b++) totalBits += flush(blockLists[b], b === blockLists.length - 1);
-    if (best === null || totalBits < best.bits) best = { bits: totalBits, boundaries, blockSize: size };
+    lit[256]++;
+    sets.push(costTables(huffmanLengths(lit, 15), huffmanLengths(dist, 15)));
   }
-  return best;
+  const blockOf = new Uint16Array(data.length);
+  for (let b = 0; b + 1 < byteBounds.length; b++) blockOf.fill(b, byteBounds[b], byteBounds[b + 1]);
+  const { prev } = optimalParse(data, mlen, mdist, { sets, blockOf }, loopCap);
+  return backtrackTokens(data, mlen, mdist, prev).toks;
 }
 
 // ---------- main entry ----------
@@ -830,7 +978,10 @@ function deflateOptimal(data, opts = {}) {
     goodLength: opts.goodLength ?? 32,
     iterations: opts.iterations ?? 2,
     loopCap: opts.loopCap ?? 258,
-    reparse: opts.reparse ?? true,
+    grid: opts.grid ?? 32,
+    depth: opts.depth ?? 5,
+    minBytes: opts.minBytes ?? 4096,
+    margin: opts.margin ?? 8,
   };
   const { mlen, mdist } = findMatches(data, o);
   let freqs = greedyFreqs(data, mlen, mdist);
@@ -846,51 +997,23 @@ function deflateOptimal(data, opts = {}) {
     llLen = huffmanLengths(freqs.lit, 15);
     dLen = huffmanLengths(freqs.dist, 15);
   }
-  // block splitting
-  let split = chooseBlocks(toks, data.length, o);
-  if (split.boundaries.length > 2 && o.reparse) {
-    // re-parse with per-block cost tables, then re-choose blocks once
-    const sets = [];
-    // build per-block lengths from current tokens
-    const blockLists = split.boundaries.slice(0, -1).map(() => []);
-    let pos = 0, bi = 0;
-    for (let k = 0; k < toks.length; k++) {
-      const tok = toks[k];
-      const L = tok >>> 16;
-      while (bi < split.boundaries.length - 2 && pos >= split.boundaries[bi + 1]) bi++;
-      blockLists[bi].push(tok);
-      pos += L === 0 ? 1 : L;
-    }
-    for (const bl of blockLists) {
-      const f = tokenFreqs(bl);
-      sets.push(costTables(huffmanLengths(f.lit, 15), huffmanLengths(f.dist, 15)));
-    }
-    const tables = { sets, blockSize: split.blockSize };
-    const { prev } = optimalParse(data, mlen, mdist, tables, o.loopCap);
-    const bt = backtrackTokens(data, mlen, mdist, prev);
-    toks = bt.toks;
-    split = chooseBlocks(toks, data.length, o);
+  // dynamic block splitting (v3): split where token statistics change, re-parse
+  // against the per-block tables, then split once more. Uniform sizes are no longer tried.
+  let split = dynSplit(toks, data.length, o);
+  if (split.tokBounds.length > 2) {
+    toks = reparseWithBounds(data, toks, mlen, mdist, split.byteBounds, o.loopCap);
+    split = dynSplit(toks, data.length, o);
   }
   // emit
   const bw = new BitWriter(data.length + 65536);
-  const boundaries = split.boundaries;
-  let pos = 0, bi = 0;
-  const blockLists = boundaries.slice(0, -1).map(() => []);
-  for (let k = 0; k < toks.length; k++) {
-    const tok = toks[k];
-    const L = tok >>> 16;
-    while (bi < boundaries.length - 2 && pos >= boundaries[bi + 1]) bi++;
-    blockLists[bi].push(tok);
-    pos += L === 0 ? 1 : L;
-  }
-  for (let b = 0; b < blockLists.length; b++) {
-    const bl = blockLists[b];
+  for (let b = 0; b + 1 < split.tokBounds.length; b++) {
+    const bl = toks.subarray(split.tokBounds[b], split.tokBounds[b + 1]);
     const f = tokenFreqs(bl);
     const ll = huffmanLengths(f.lit, 15);
     const dd = huffmanLengths(f.dist, 15);
     const dynBits = 3 + buildDynamicHeader(ll, dd).bits + tokenBits(bl, ll, dd);
     const fixBits = 3 + tokenBitsFixed(bl);
-    emitBlock(bw, bl, ll, dd, b === blockLists.length - 1, fixBits < dynBits);
+    emitBlock(bw, bl, ll, dd, b === split.tokBounds.length - 2, fixBits < dynBits);
   }
   bw.align();
   const deflate = bw.bytes();
@@ -902,14 +1025,16 @@ function deflateOptimal(data, opts = {}) {
   out[out.length - 3] = (ad >>> 16) & 0xff;
   out[out.length - 2] = (ad >>> 8) & 0xff;
   out[out.length - 1] = ad & 0xff;
-  return { stream: out, blocks: blockLists.length, blockSize: split.blockSize };
+  return { stream: out, blocks: split.tokBounds.length - 1 };
 }
 
 // Custom optimal-parse DEFLATE settings (zopfli-style, written from scratch).
-// loopCap 64 + maxChain 256: 534,279 total on the practice winners (vs 533,674 for the
-// full loopCap 258 / 29 s) at 18.2 s — the time/quality sweet spot. The full setting costs
-// +11 s for only ~600 bytes, and the entry must fit 60 s on a 1-CPU sandbox.
-const DEFLATE_OPTS = Object.freeze({ maxChain: 256, niceLength: 64, goodLength: 32, iterations: 2, loopCap: 64, reparse: true });
+// loopCap 64 + maxChain 256, 2 iterations, dynamic block splitting (grid 16, depth 5).
+// Grid 32 gained only ~155 bytes over grid 16 on practice but cost ~2x the split time,
+// so grid 16 is the time/quality sweet spot.
+// Runtime fallback, measured on practice: loopCap 32 runs ~27 s at ~719k (v2 numbers);
+// switch DEFLATE_OPTS.loopCap to 32 only if the server grade is at risk of the 60 s wall.
+const DEFLATE_OPTS = Object.freeze({ maxChain: 256, niceLength: 64, goodLength: 32, iterations: 2, loopCap: 64, grid: 16, depth: 5, minBytes: 4096, margin: 8 });
 
 function compressInstance(rgba, width, height) {
   // Per form, rank filter choices by an actual level-6 deflate (v1: this tracked the
