@@ -12,10 +12,12 @@ compresses the winner with a custom optimal-parse / lazy-match DEFLATE
 written from scratch in this file (zopfli-style: 3-byte hash match finder,
 optimal-parse DP, package-merge Huffman, block splitting with reparse),
 falling back to the best of four zlib level-9 variants whenever that wins.
-Practice score 723,036 on the kit practice set (8/8 passed,
-deterministic, 31.6 s for all 8 instances), beating the house baseline
-fixed-paeth 1.0.0 (420,399) by 72%. No network, no clock, no randomness —
-the same bytes on every run.
+v3 adds one variable over v2: dynamic block splitting (split points chosen
+by DP over token ranges instead of uniform block sizes) and a Viterbi strip
+filter (1-row lookahead on close per-row filter calls). Practice score
+729,720 on the kit practice set (8/8 passed, deterministic, 37.1 s for
+all 8 instances), beating the house baseline fixed-paeth 1.0.0 (420,399)
+by 74%. No network, no clock, no randomness — the same bytes on every run.
 
 Run it with:
 
