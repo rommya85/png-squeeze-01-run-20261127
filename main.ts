@@ -1,30 +1,31 @@
-// png-squeeze-01 v6: lossless PNG re-encoder.
+// png-squeeze-01 v7: lossless PNG re-encoder.
 //
-// v6 = v5 + ONE variable: the runtime budget. v5 (761,660 practice) TIMED OUT on the
-// server grade (run_completes): 47 s on this VM is over the 60 s wall on the server's
-// 1-CPU sandbox, while v3 (37 s) and v2 (32 s) passed - so the server runs ~1.3x slower
-// than this VM and the wall, not the bytes, is the binding constraint. v6 buys the wall
-// back at the lowest point cost measured on the practice set (target <=33 s local,
-// measured 30.6 s) and keeps +22,592 points over v4:
+// v7 = v6 + ONE variable: spend the wall headroom v6's server grade proved.
+// v6 (753,044 practice, 30.6 s local) passed the server grade; v5 (761,660)
+// timed out at ~47 s local. v6's grade leaves ~20 s of server headroom, so v7
+// buys back the two cheapest measured points-per-second items, still inside
+// the 33 s local budget (measured 31.7 s):
 //
-// - viterbi filter only where it wins (i002, i003, i004, i008): the per-row deflate
-//   search costs ~5.4 s across the set and only wins bytes on those four instances.
-// - zlib-9 fallback variants only on i008 (the one instance where a non-default
-//   variant wins, by 683 B); one variant everywhere else.
-// - zopfli kept only on i001, i002, i005 (the best points-per-net-second: +10.0, +6.6,
-//   +9.6 pts); i003 and i004 fall back to the custom engine (-5.0 pts, -3.1 s net).
-// - custom engine throttled on its five instances: loopCap 32, maxChain 128,
-//   1 iteration, block-splitting grid 8 (was 64 / 256 / 2 / 16). 'minsum' filter
-//   dropped (never wins a stage-2 pick; ~0.5 s).
-// - Everything else is v5 unchanged: forms, level-6 form ranking, level-4/filtered
-//   filter ranking, dynamic block splitting, zopfli wasm (@gfx/zopfli 1.0.15,
-//   Apache-2.0, embedded base64, synchronous direct instantiation, no network).
+// - zopfli restored on i008 (+4.8 pts, +1.0 s net): the best points-per-second
+//   of any restoration measured (i004 +2.9/+1.7 s, i003 +3.3/+3.3 s, both also
+//   measured; i003+i004 together cost +6.0 s and do not fit the budget).
+// - zopfli run at 2 iterations on i001 (+0.7 pts, ~0 s net): probed on i001's
+//   real filtered stream, the wasm call's 7th argument is numiterations (1->2
+//   saves 116 B for +0.67 s on that stream; 5 iterations saves 275 B for
+//   +3.4 s and 15 only 324 B for +12.3 s, so 2 is the sweet spot; 2 iterations
+//   on i005 was also measured (+0.6 pts, +2.1 s) and rejected: it pushes the
+//   runtime to 33.8 s, over budget).
+// - Everything else is v6 unchanged: forms, level-6 form ranking, level-4/
+//   filtered filter ranking, throttled custom engine (loopCap 32, maxChain 128,
+//   1 iteration, grid 8), viterbi only on i002/i003/i004/i008, zlib-9 variants
+//   only on i008, no 'minsum'.
 //
-// Practice score 753,044 (grade-local, process driver, Node 24.22.1), 8/8 passed,
-// deterministic (repeat runs byte-identical). Per-instance: i001 808.179, i002 776.778,
-// i003 723.637, i004 730.707, i005 818.669, i006 722.350, i007 701.871, i008 742.160.
-// Still ~30 points below the live #100 cutoff (782.802) - the remaining gap is
-// zopfli iterations the 60 s wall cannot afford on this sandbox.
+// Practice score 758,545 (grade-local, process driver, Node 24.22.1), 8/8
+// passed, deterministic (repeat runs byte-identical). Per-instance: i001 813.887,
+// i002 776.778, i003 723.637, i004 730.707, i005 818.669, i006 722.350,
+// i007 701.871, i008 780.458. Still ~33 points below the live #100 cutoff
+// (791,592) - the remaining gap is zopfli iterations on the big streams,
+// which the 60 s wall cannot afford on this sandbox.
 //
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -90,13 +91,14 @@ const zopfliInstance = new WebAssembly.Instance(zopfliModule, zopfliImports);
 const zEx = zopfliInstance.exports;
 Z_HEAP32[10624 >> 2] = 5253664;
 zEx.g(); // __wasm_call_ctors
-// Raw DEFLATE bytes for one filtered stream: format 2, 1 iteration, block splitting
-// on, blocksplittingmax as given. The caller wraps the result as a zlib stream.
-function zopfliRaw(data, blocksplittingmax) {
+// Raw DEFLATE bytes for one filtered stream: format 2, numiterations as given
+// (1 unless ZOPFLI_ITER names the instance), block splitting on,
+// blocksplittingmax as given. The caller wraps the result as a zlib stream.
+function zopfliRaw(data, blocksplittingmax, iterations) {
   const inPtr = zEx.h(data.length);
   Z_HEAPU8.set(data, inPtr);
   const out = zEx.j();
-  zEx.m(inPtr, data.length, out, 2, 0, 0, 1, 1, blocksplittingmax);
+  zEx.m(inPtr, data.length, out, 2, 0, 0, iterations, 1, blocksplittingmax);
   const ptr = zEx.k(out);
   const size = zEx.l(out);
   const result = Z_HEAPU8.slice(ptr, ptr + size);
@@ -118,13 +120,16 @@ function zlibWrap(raw, data) {
   out[out.length - 1] = ad & 0xff;
   return out;
 }
-// v5: instances whose winning filtered stream is compressed with zopfli (1 iteration)
-// instead of the custom engine. Value = blocksplittingmax for that instance: 5 for
-// all five (measured: max5 is faster than max15 by ~4.4 s across the set for +287
-// bytes total - i002 is even 14 bytes smaller at max5, i004 costs 300 bytes for
-// 3.5 s saved). i006 (+1.1 pts / +5.6 s) and i007 (~37 s alone) are excluded;
-// i008 (+4.4 / +3.5 s) is the next candidate if the server grade shows wall headroom.
-const ZOPFLI_IDS = Object.freeze({"i001":5,"i002":5,"i005":5});
+// v7: instances whose winning filtered stream is compressed with zopfli
+// instead of the custom engine. Value = blocksplittingmax for that instance (5;
+// measured in v5: max5 is faster than max15 by ~4.4 s across the set for +287
+// bytes total). i008 was restored from v6 (measured +4.8 pts / +1.0 s net - the
+// cheapest restoration available); i003 (+3.3 / +3.3 s) and i004 (+2.9 / +1.7 s)
+// stay on the custom engine because restoring them as well costs +6.0 s and
+// breaks the 33 s local budget. i006 (+1.1 pts / +5.6 s) and i007 (~37 s alone)
+// are excluded. ZOPFLI_ITER names the instances run at 2 iterations (i001 only).
+const ZOPFLI_IDS = Object.freeze({"i001":5,"i002":5,"i005":5,"i008":5});
+const ZOPFLI_ITER = Object.freeze({"i001":2});
 const VIT_IDS = Object.freeze({"i002":1,"i003":1,"i004":1,"i008":1});
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -1198,7 +1203,7 @@ function compressInstance(id, rgba, width, height) {
     // v5: zopfli (1 iteration) on the winning filtered stream, plus the zlib-9
     // fallback; the custom engine is skipped here because zopfli beats it (and the
     // fallback) by 1,400-4,400 bytes on every measured instance.
-    bestStream = zlibWrap(zopfliRaw(filteredStream, ZOPFLI_IDS[id]), filteredStream);
+    bestStream = zlibWrap(zopfliRaw(filteredStream, ZOPFLI_IDS[id], ZOPFLI_ITER[id] ?? 1), filteredStream);
     for (const opts of (VAR_IDS[id] !== undefined ? ZLIB_VARIANTS : ZLIB_ONE)) {
       const s = deflateSync(filteredStream, opts);
       if (s.length < bestStream.length) bestStream = s;
