@@ -1,25 +1,25 @@
-// png-squeeze-01 v8: lossless PNG re-encoder.
+// png-squeeze-01 v9: lossless PNG re-encoder.
 //
-// v8 = v7 + ONE variable: restore zopfli on i004, the last restoration that
-// fits the wall now that v7's server grade has proved the headroom.
-// v7 (758,545 practice, 31.7 s local) passed the server grade with ~19 s to
-// spare; v3 passed at 37.1 s local and v5 timed out at ~47 s. i004 was
-// measured on its own at +2.9 pts for +1.7 s (and +2.9 on top of i008, so it
-// is additive) - the next-cheapest restoration after i008. At 33.7 s local
-// v8 sits 0.7 s over the old 33 s budget but still 3.4 s under v3's proven
-// 37.1 s, i.e. ~44-55 s at the measured 1.28x-1.62x server factor, inside
-// the 60 s wall. The variant was pre-measured as v7f (760.732, 33.7-33.8 s)
-// without v7's i001 2-iteration gain; v8 keeps that gain, so it should
-// score ~761.4, +2.9 over v7.
+// v9 = v8 + ONE variable: restore zopfli on i003, the last measured lever.
+// v8 scored 761,438 on the server (rank 356, no timeout) at 34.2-34.7 s local;
+// the live #100 cutoff has climbed to 793,284, so v8 still sits ~31.8 points
+// below it. i003 was measured in the v7 build at +3.3 pts for +3.3-4.3 s, so
+// v9 should land near 764.7 at ~37.5-39 s local. That is exactly v3's level
+// (37.1 s local, which passed the server grade), and at the measured server
+// factor of 1.28x-1.62x it grades in ~48-63 s - the top end of the range
+// touches the 60 s wall. A timeout scores zero, so this version is a
+// calculated risk: the same +3.3 that v8 banked on i004, one step further up
+// the wall. The parent decides whether to submit it; v8 stays restorable
+// for free via final-entry PUT.
 //
-// - Everything else is v7 unchanged: zopfli on i001 (2 iterations), i002,
-//   i005, i008 (1 iteration); forms, level-6 form ranking, level-4/filtered
+// - Everything else is v8 unchanged: zopfli on i001 (2 iterations), i002,
+//   i004, i005, i008 (1 iteration); forms, level-6 form ranking, level-4/filtered
 //   filter ranking, throttled custom engine (loopCap 32, maxChain 128,
 //   1 iteration, grid 8), viterbi only on i002/i003/i004/i008, zlib-9 variants
 //   only on i008, no 'minsum'.
-// - Rejected, measured: i003 restoration (+3.3 pts, +3.3-4.3 s) would push
-//   v8 to ~37 s local - v3's exact level, a coin flip at the worst server
-//   factor; not taken while a timeout scores zero.
+// - Nothing else is left to restore: after i003, zopfli runs on six of the
+//   eight instances; i006 and i007 are the big rich/alpha streams whose
+//   zopfli cost (i007 alone ~37 s) can never fit the wall.
 //
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -122,7 +122,7 @@ function zlibWrap(raw, data) {
 // stay on the custom engine because restoring them as well costs +6.0 s and
 // breaks the 33 s local budget. i006 (+1.1 pts / +5.6 s) and i007 (~37 s alone)
 // are excluded. ZOPFLI_ITER names the instances run at 2 iterations (i001 only).
-const ZOPFLI_IDS = Object.freeze({"i001":5,"i002":5,"i004":5,"i005":5,"i008":5});
+const ZOPFLI_IDS = Object.freeze({"i001":5,"i002":5,"i003":5,"i004":5,"i005":5,"i008":5});
 const ZOPFLI_ITER = Object.freeze({"i001":2});
 const VIT_IDS = Object.freeze({"i002":1,"i003":1,"i004":1,"i008":1});
 
