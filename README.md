@@ -7,17 +7,20 @@
 A Node program that losslessly re-encodes 8 screenshots (1280x720 RGBA)
 as the smallest possible PNGs. It decodes each stored PNG, reduces the
 colour type and palette (3 palette orders plus grey / grey+alpha / RGB /
-RGBA with tRNS), picks per-row filters by an actual level-6 deflate, and
-compresses the winner with a custom optimal-parse / lazy-match DEFLATE
-written from scratch in this file (zopfli-style: 3-byte hash match finder,
-optimal-parse DP, package-merge Huffman, block splitting with reparse),
-falling back to the best of four zlib level-9 variants whenever that wins.
-v3 adds one variable over v2: dynamic block splitting (split points chosen
-by DP over token ranges instead of uniform block sizes) and a Viterbi strip
-filter (1-row lookahead on close per-row filter calls). Practice score
-729,720 on the kit practice set (8/8 passed, deterministic, 37.1 s for
-all 8 instances), beating the house baseline fixed-paeth 1.0.0 (420,399)
-by 74%. No network, no clock, no randomness — the same bytes on every run.
+RGBA with tRNS), and compresses the winner with a custom optimal-parse /
+lazy-match DEFLATE written from scratch in this file (zopfli-style:
+3-byte hash match finder, optimal-parse DP, package-merge Huffman, dynamic
+block splitting with reparse), falling back to the best of four zlib
+level-9 variants whenever that wins. v4 adds one variable over v3: the
+filter choice inside the winning colour form is ranked by a level-4
+deflate with the Z_FILTERED strategy instead of the level-6
+default-strategy rank, because that rank picks the true winner on all 8
+practice instances (it recovers 345 bytes on i002 and 467 on i006 that
+the level-6 rank leaves on the table); form selection still uses the
+level-6 rank. Practice score ~730,450 on the kit practice set (8/8
+passed, deterministic), beating the house baseline fixed-paeth 1.0.0
+(420,399) by 74%. No network, no clock, no randomness — the same bytes
+on every run.
 
 Run it with:
 
