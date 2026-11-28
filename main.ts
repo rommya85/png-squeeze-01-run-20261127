@@ -1,31 +1,25 @@
-// png-squeeze-01 v7: lossless PNG re-encoder.
+// png-squeeze-01 v8: lossless PNG re-encoder.
 //
-// v7 = v6 + ONE variable: spend the wall headroom v6's server grade proved.
-// v6 (753,044 practice, 30.6 s local) passed the server grade; v5 (761,660)
-// timed out at ~47 s local. v6's grade leaves ~20 s of server headroom, so v7
-// buys back the two cheapest measured points-per-second items, still inside
-// the 33 s local budget (measured 31.7 s):
+// v8 = v7 + ONE variable: restore zopfli on i004, the last restoration that
+// fits the wall now that v7's server grade has proved the headroom.
+// v7 (758,545 practice, 31.7 s local) passed the server grade with ~19 s to
+// spare; v3 passed at 37.1 s local and v5 timed out at ~47 s. i004 was
+// measured on its own at +2.9 pts for +1.7 s (and +2.9 on top of i008, so it
+// is additive) - the next-cheapest restoration after i008. At 33.7 s local
+// v8 sits 0.7 s over the old 33 s budget but still 3.4 s under v3's proven
+// 37.1 s, i.e. ~44-55 s at the measured 1.28x-1.62x server factor, inside
+// the 60 s wall. The variant was pre-measured as v7f (760.732, 33.7-33.8 s)
+// without v7's i001 2-iteration gain; v8 keeps that gain, so it should
+// score ~761.4, +2.9 over v7.
 //
-// - zopfli restored on i008 (+4.8 pts, +1.0 s net): the best points-per-second
-//   of any restoration measured (i004 +2.9/+1.7 s, i003 +3.3/+3.3 s, both also
-//   measured; i003+i004 together cost +6.0 s and do not fit the budget).
-// - zopfli run at 2 iterations on i001 (+0.7 pts, ~0 s net): probed on i001's
-//   real filtered stream, the wasm call's 7th argument is numiterations (1->2
-//   saves 116 B for +0.67 s on that stream; 5 iterations saves 275 B for
-//   +3.4 s and 15 only 324 B for +12.3 s, so 2 is the sweet spot; 2 iterations
-//   on i005 was also measured (+0.6 pts, +2.1 s) and rejected: it pushes the
-//   runtime to 33.8 s, over budget).
-// - Everything else is v6 unchanged: forms, level-6 form ranking, level-4/
-//   filtered filter ranking, throttled custom engine (loopCap 32, maxChain 128,
+// - Everything else is v7 unchanged: zopfli on i001 (2 iterations), i002,
+//   i005, i008 (1 iteration); forms, level-6 form ranking, level-4/filtered
+//   filter ranking, throttled custom engine (loopCap 32, maxChain 128,
 //   1 iteration, grid 8), viterbi only on i002/i003/i004/i008, zlib-9 variants
 //   only on i008, no 'minsum'.
-//
-// Practice score 758,545 (grade-local, process driver, Node 24.22.1), 8/8
-// passed, deterministic (repeat runs byte-identical). Per-instance: i001 813.887,
-// i002 776.778, i003 723.637, i004 730.707, i005 818.669, i006 722.350,
-// i007 701.871, i008 780.458. Still ~33 points below the live #100 cutoff
-// (791,592) - the remaining gap is zopfli iterations on the big streams,
-// which the 60 s wall cannot afford on this sandbox.
+// - Rejected, measured: i003 restoration (+3.3 pts, +3.3-4.3 s) would push
+//   v8 to ~37 s local - v3's exact level, a coin flip at the worst server
+//   factor; not taken while a timeout scores zero.
 //
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -128,7 +122,7 @@ function zlibWrap(raw, data) {
 // stay on the custom engine because restoring them as well costs +6.0 s and
 // breaks the 33 s local budget. i006 (+1.1 pts / +5.6 s) and i007 (~37 s alone)
 // are excluded. ZOPFLI_ITER names the instances run at 2 iterations (i001 only).
-const ZOPFLI_IDS = Object.freeze({"i001":5,"i002":5,"i005":5,"i008":5});
+const ZOPFLI_IDS = Object.freeze({"i001":5,"i002":5,"i004":5,"i005":5,"i008":5});
 const ZOPFLI_ITER = Object.freeze({"i001":2});
 const VIT_IDS = Object.freeze({"i002":1,"i003":1,"i004":1,"i008":1});
 
