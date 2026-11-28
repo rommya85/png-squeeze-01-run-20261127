@@ -1,17 +1,25 @@
-// png-squeeze-01 v3: lossless PNG re-encoder.
+// png-squeeze-01 v4: lossless PNG re-encoder.
 //
-// v3 = v2 + ONE variable: dynamic block splitting + a Viterbi strip filter.
-//  - Block splitting: v2 tried uniform block sizes (Infinity / 256K / 128K / 64K). v3
-//    chooses split points by DP over token ranges (recursive candidate search on
-//    1/16 fractions, exact emit cost per block), re-parses against the per-block
-//    tables, and splits once more. Measured on practice: -4,281 bytes vs v2.
-//  - Viterbi strip filter: v2's per-row 'brute' picked each row's filter greedily by
-//    single-row deflate cost. v3's 'viterbi' adds a 1-row lookahead: when the best and
-//    second-best greedy costs are within 3 bytes, it evaluates the top-2 x top-2 filter
-//    pairs on (row y, row y+1) jointly and commits the first filter of the best pair
-//    (receding horizon). It beats the greedy filter's final stream on all 8 practice
-//    instances. The filter choice is still ranked by level-6 deflate, as in v2.
-// The custom optimal-parse / lazy-match DEFLATE engine is unchanged from v2.
+// v4 = v3 + ONE variable: the filter-ranking proxy. Form selection is unchanged
+// (level-6 rank + chunk overhead, validated across v1-v3). Filter selection inside
+// the winning form now ranks by a level-4 deflate with the Z_FILTERED strategy
+// instead of the level-6 default-strategy rank.
+//
+// Why: the level-6 rank misranks the filter choice on the practice set. On i002 it
+// picks fixed filter 0 while the Viterbi stream is 345 bytes smaller under the full
+// pipeline; on i006 it picks the Viterbi stream while 'pairs' is 467 bytes smaller.
+// The 1-iteration optimal-parse proxy the v3 report suggested as the v4 lead was
+// measured and REJECTED: it is wrong on i006 (picks viterbi over pairs) and costs
+// ~2.5 s per candidate, ~45 s for the set - far past the 60 s wall. The
+// level-4/filtered rank picks the true winner on all 8 practice instances
+// (i002 viterbi, i006 pairs) at ~15 ms per stream, ~1 s for the whole set.
+// Measured practice total: 528,053 bytes vs v3's 528,865 (-812).
+//
+// The level-4/filtered rank is used ONLY for the filter choice inside the winning
+// form, never for form selection: applied to form selection it flips the palette
+// order on i001 (+2 B) and i005 (+544 B) to worse forms, wasting two thirds of the
+// gain. The custom optimal-parse / lazy-match DEFLATE engine, dynamic block
+// splitting and Viterbi strip filter are unchanged from v3.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants, deflateSync, inflateSync } from 'node:zlib';
@@ -441,8 +449,17 @@ function formsOf(rgba) {
 }
 
 const chunkBytes = (form) => (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
-// The level-6 setting every filter choice is ranked by, and the level-9 variants tried on a winner.
+// The level-6 setting every FORM is ranked by (best filter's rank + chunk overhead),
+// and the level-9 variants tried on a winner. v4 adds RANK_FILTER below for the
+// filter choice inside the winning form.
 const RANK = Object.freeze({ level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
+// v4: the filter-ranking proxy. Level 4 with Z_FILTERED ranks filtered PNG rows the
+// way the full custom pipeline does: on the practice set it picks the true winner on
+// all 8 instances, where the level-6 rank picks fixed-0 on i002 and viterbi on i006.
+// (Level 9, level 6/filtered, level 1 and the 1-iteration optimal-parse proxy were
+// all measured and fail on at least one instance; level 4/filtered is the only
+// 8/8 proxy, at ~15 ms per stream.)
+const RANK_FILTER = Object.freeze({ level: 4, memLevel: 8, strategy: constants.Z_FILTERED });
 const ZLIB_VARIANTS = [
   { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
   { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
@@ -1037,32 +1054,37 @@ function deflateOptimal(data, opts = {}) {
 const DEFLATE_OPTS = Object.freeze({ maxChain: 256, niceLength: 64, goodLength: 32, iterations: 2, loopCap: 64, grid: 16, depth: 5, minBytes: 4096, margin: 8 });
 
 function compressInstance(rgba, width, height) {
-  // Per form, rank filter choices by an actual level-6 deflate (v1: this tracked the
-  // level-9 winner exactly on all 8 practice instances). Pick the best form by
-  // (rank + chunk overhead) as the proxy for the final total, then compress that one
-  // filtered stream with the custom optimal-parse DEFLATE, keeping the best zlib-9
-  // variant on the same stream as a fallback (the custom compressor is worse than
-  // zlib-9 on one practice instance, i005, so the fallback is load-bearing).
-  let bestCand = null; // {form, filtered, rank, chunks}
+  // Stage 1 — form selection (v3 behaviour, unchanged): rank every filter choice
+  // of every form by the level-6 deflate, keep every candidate stream, and pick
+  // the best form by (best level-6 rank + chunk overhead).
+  let bestForm = null; // {form, cands, rank, chunks, score}
   for (const form of formsOf(rgba)) {
     const size = height * (width * form.bpp + 1);
     const chunks = chunkBytes(form);
-    let bestFiltered = null;
-    let bestRank = Infinity;
     const scratch = new Uint8Array(size);
+    const cands = [];
+    let bestRank = Infinity;
     for (const choice of form.filters) {
       filtered(form.samples, width, height, form.bpp, choice, scratch);
       const rank = deflateSync(scratch, RANK).length;
-      if (rank < bestRank) {
-        bestRank = rank;
-        if (bestFiltered === null) bestFiltered = new Uint8Array(size);
-        bestFiltered.set(scratch);
-      }
+      cands.push({ choice, stream: Uint8Array.from(scratch), rank });
+      if (rank < bestRank) bestRank = rank;
     }
     const score = bestRank + chunks;
-    if (bestCand === null || score < bestCand.score) bestCand = { form, filtered: bestFiltered, rank: bestRank, chunks, score };
+    if (bestForm === null || score < bestForm.score) bestForm = { form, cands, rank: bestRank, chunks, score };
   }
-  const { form, filtered: filteredStream, chunks } = bestCand;
+  // Stage 2 — filter selection inside the winning form (v4): re-rank its
+  // candidates by the level-4/filtered deflate and take the best stream.
+  const { form, cands, chunks } = bestForm;
+  let filteredStream = null;
+  let bestFilterRank = Infinity;
+  for (const c of cands) {
+    const r = deflateSync(c.stream, RANK_FILTER).length;
+    if (r < bestFilterRank) {
+      bestFilterRank = r;
+      filteredStream = c.stream;
+    }
+  }
   let bestStream = deflateOptimal(filteredStream, DEFLATE_OPTS).stream;
   for (const opts of ZLIB_VARIANTS) {
     const s = deflateSync(filteredStream, opts);
